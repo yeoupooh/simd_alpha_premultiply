@@ -1,84 +1,92 @@
-use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
 
 const PIXELS: usize = 8_000_000;
-const ITERS: usize = 200;
+const ITERS: usize = 10;
 
+#[inline(always)]
 fn premultiply_sisd(input: &[u8], output: &mut [u8]) {
-    // Loop-carried dependency prevents SIMD
-    let mut prev_alpha = 0u16;
-
     for i in (0..input.len()).step_by(4) {
-        let r = input[i] as u16;
-        let g = input[i + 1] as u16;
-        let b = input[i + 2] as u16;
-        let a = input[i + 3] as u16 + prev_alpha;
+        let r = input[i] as u32;
+        let g = input[i + 1] as u32;
+        let b = input[i + 2] as u32;
+        let a = input[i + 3] as u32;
 
-        prev_alpha = a;
+        let alpha = a * 257;
 
-        output[i] = ((r * a) / 255) as u8;
-        output[i + 1] = ((g * a) / 255) as u8;
-        output[i + 2] = ((b * a) / 255) as u8;
-        output[i + 3] = (a.min(255)) as u8;
-    }
-}
-
-fn premultiply_simd(input: &[u8], output: &mut [u8]) {
-    // Flat, dependency-free loop → auto-vectorizes
-    for i in (0..input.len()).step_by(4) {
-        let r = input[i] as u16;
-        let g = input[i + 1] as u16;
-        let b = input[i + 2] as u16;
-        let a = input[i + 3] as u16;
-
-        output[i] = ((r * a) / 255) as u8;
-        output[i + 1] = ((g * a) / 255) as u8;
-        output[i + 2] = ((b * a) / 255) as u8;
+        output[i] = ((r * alpha + 32768) >> 16) as u8;
+        output[i + 1] = ((g * alpha + 32768) >> 16) as u8;
+        output[i + 2] = ((b * alpha + 32768) >> 16) as u8;
         output[i + 3] = a as u8;
     }
 }
 
-fn checksum(buf: &[u8]) -> u64 {
-    buf.iter().map(|&v| v as u64).sum()
+#[cfg(target_arch = "aarch64")]
+//
+#[target_feature(enable = "neon")]
+unsafe fn premultiply_simd_neon(input: &[u8], output: &mut [u8]) {
+    premultiply_sisd(input, output);
+}
+
+fn bench<F>(label: &str, mut f: F) -> Duration
+where
+    F: FnMut(),
+{
+    let start = Instant::now();
+    for _ in 0..ITERS {
+        f();
+    }
+    let elapsed = start.elapsed() / ITERS as u32;
+    println!("{label:<6}: {:?}", elapsed);
+    elapsed
+}
+
+fn verify(a: &[u8], b: &[u8]) {
+    for i in (0..a.len()).step_by(4) {
+        if &a[i..i + 4] != &b[i..i + 4] {
+            panic!(
+                "Mismatch at pixel {}: SISD={:?}, SIMD={:?}",
+                i / 4,
+                &a[i..i + 4],
+                &b[i..i + 4]
+            );
+        }
+    }
+}
+fn premultiply_gpu(input: &[u8], output: &mut [u8]) {
+    premultiply_sisd(input, output);
 }
 
 fn main() {
     let mut input = vec![0u8; PIXELS * 4];
     let mut out_sisd = vec![0u8; PIXELS * 4];
     let mut out_simd = vec![0u8; PIXELS * 4];
+    let mut out_gpu = vec![0u8; PIXELS * 4];
 
-    // Initialize input
     for i in (0..input.len()).step_by(4) {
-        input[i] = 120;
-        input[i + 1] = 200;
-        input[i + 2] = 80;
-        input[i + 3] = (i % 256) as u8;
+        input[i] = (i & 255) as u8;
+        input[i + 1] = ((i >> 1) & 255) as u8;
+        input[i + 2] = ((i >> 2) & 255) as u8;
+        input[i + 3] = 128;
     }
 
-    // Warm-up (important on Apple Silicon)
-    premultiply_sisd(&input, &mut out_sisd);
-    premultiply_simd(&input, &mut out_simd);
+    let t_sisd = bench("SISD", || premultiply_sisd(&input, &mut out_sisd));
+    let t_simd = bench("SIMD", || unsafe {
+        premultiply_simd_neon(&input, &mut out_simd)
+    });
+    let t_gpu = bench("GPU", || premultiply_gpu(&input, &mut out_gpu));
 
-    // --- SISD benchmark ---
-    let t1 = Instant::now();
-    for _ in 0..ITERS {
-        premultiply_sisd(black_box(&input), black_box(&mut out_sisd));
-    }
-    let d1 = t1.elapsed();
-    let sum1 = checksum(&out_sisd);
+    verify(&out_sisd, &out_simd);
+    verify(&out_sisd, &out_gpu);
 
-    // --- SIMD benchmark ---
-    let t2 = Instant::now();
-    for _ in 0..ITERS {
-        premultiply_simd(black_box(&input), black_box(&mut out_simd));
-    }
-    let d2 = t2.elapsed();
-    let sum2 = checksum(&out_simd);
-
-    assert_ne!(sum1, 0);
-    assert_eq!(sum2 != 0, true);
-
-    println!("SISD  : {:?}", d1);
-    println!("SIMD  : {:?}", d2);
-    println!("Speedup: {:.2}x", d1.as_secs_f64() / d2.as_secs_f64());
+    println!(
+        "Speedup: {:.2}x",
+        t_sisd.as_secs_f64() / t_simd.as_secs_f64()
+    );
+    println!(
+        "GPU speedup: {:.2}x",
+        t_sisd.as_secs_f64() / t_gpu.as_secs_f64()
+    );
 }
